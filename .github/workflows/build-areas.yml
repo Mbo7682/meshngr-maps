@@ -123,7 +123,7 @@ jobs:
             pmtiles extract "$SRC" "$AREA.pmtiles" --region="areas/regions/$AREA.geojson" --maxzoom=$MAXZ --download-threads=8
             SIZE=$(stat -c%s "$AREA.pmtiles")
           fi
-          pmtiles show "$AREA.pmtiles" | head -20
+          pmtiles show "$AREA.pmtiles" > show.txt; head -20 show.txt
           SHA=$(sha256sum "$AREA.pmtiles" | awk '{print $1}')
           cat > "$AREA.json" <<EOF
           {"id":"$AREA","url":"https://github.com/${{ github.repository }}/releases/download/$TAG/$AREA.pmtiles","size":$SIZE,"sha256":"$SHA","version":"$PLANET","maxZoom":$MAXZ,"source":"$SRC"}
