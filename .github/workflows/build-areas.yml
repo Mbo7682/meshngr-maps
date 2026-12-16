@@ -1,0 +1,165 @@
+# Cuts offline map areas (countries, or regions of big countries) out of a
+# Protomaps daily planet build with 'pmtiles extract' (HTTP range requests,
+# no planet download) and publishes each as a GitHub Release asset.
+# Map data (c) OpenStreetMap contributors, ODbL. Boundaries: Natural Earth.
+name: Build map areas
+
+on:
+  workflow_dispatch:
+    inputs:
+      areas:
+        description: "Area ids, comma separated, or prefixes ending in * (USA-*), or 'all'. Max 250 per run."
+        required: true
+        default: 'USA-california'
+      release:
+        description: 'Release tag to upload to'
+        required: true
+        default: 'maps-2026-12'
+      planet:
+        description: 'Protomaps build date YYYYMMDD (blank = latest)'
+        required: false
+        default: '20261216'
+      skip_existing:
+        description: 'Skip areas already in the release'
+        required: false
+        default: 'true'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-areas-${{ github.event.inputs.release }}-${{ github.run_id }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+      planet: ${{ steps.p.outputs.date }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve planet build
+        id: p
+        run: |
+          set -euo pipefail
+          DATE="${{ github.event.inputs.planet }}"
+          if [ -n "$DATE" ] && [ "$(curl -s -o /dev/null -w '%{http_code}' -I "https://build.protomaps.com/${DATE}.pmtiles")" != "200" ]; then
+            echo "Build $DATE not available, using latest" >&2; DATE=""
+          fi
+          if [ -z "$DATE" ]; then
+            for i in 0 1 2 3 4 5 6; do
+              CAND=$(date -u -d "${i} days ago" +%Y%m%d)
+              if [ "$(curl -s -o /dev/null -w '%{http_code}' -I "https://build.protomaps.com/${CAND}.pmtiles")" = "200" ]; then DATE=$CAND; break; fi
+            done
+          fi
+          [ -n "$DATE" ] || { echo "No planet build found" >&2; exit 1; }
+          echo "date=$DATE" >> "$GITHUB_OUTPUT"
+      - name: Ensure release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Offline maps $TAG" --latest=false \
+            --notes "Offline map areas for Meshngr, cut from Protomaps planet builds. Map data (c) OpenStreetMap contributors, ODbL. Area list: manifest/areas.json on main."
+      - name: Pick areas
+        id: m
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEL: ${{ github.event.inputs.areas }}
+          TAG: ${{ github.event.inputs.release }}
+          SKIP: ${{ github.event.inputs.skip_existing }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --json assets -q '.assets[].name' > existing.txt || true
+          python3 - <<'PY'
+          import json, os, fnmatch
+          ids = [a['id'] for a in json.load(open('areas/areas.json'))['areas']]
+          sel = [s.strip() for s in os.environ['SEL'].split(',') if s.strip()]
+          pick = ids if sel == ['all'] else [i for s in sel for i in ids if fnmatch.fnmatchcase(i, s)]
+          seen = set(); pick = [i for i in pick if not (i in seen or seen.add(i))]
+          if os.environ.get('SKIP', 'true') == 'true':
+              have = set(open('existing.txt').read().split())
+              pick = [i for i in pick if f'{i}.json' not in have]
+          pick = pick[:250]
+          print(len(pick), 'areas:', pick)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as fh:
+              fh.write('matrix=' + json.dumps({'area': pick or ['none']}) + '\n')
+          PY
+
+  extract:
+    needs: plan
+    if: ${{ !contains(needs.plan.outputs.matrix, '"none"') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    env:
+      AREA: ${{ matrix.area }}
+      TAG: ${{ github.event.inputs.release }}
+      PLANET: ${{ needs.plan.outputs.planet }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pmtiles CLI
+        run: |
+          set -euo pipefail
+          curl -fsSL -o pmtiles.tgz https://github.com/protomaps/go-pmtiles/releases/download/v1.28.2/go-pmtiles_1.28.2_Linux_x86_64.tar.gz
+          tar -xzf pmtiles.tgz && sudo mv pmtiles /usr/local/bin/pmtiles
+      - name: Extract
+        run: |
+          set -euo pipefail
+          SRC="https://build.protomaps.com/${PLANET}.pmtiles"
+          MAXZ=15
+          for attempt in 1 2 3; do
+            pmtiles extract "$SRC" "$AREA.pmtiles" --region="areas/regions/$AREA.geojson" --maxzoom=$MAXZ --download-threads=8 && break
+            echo "retry $attempt" >&2; sleep $((attempt * 30))
+          done
+          SIZE=$(stat -c%s "$AREA.pmtiles")
+          # GitHub release assets must stay under 2 GiB: drop one zoom level only if needed.
+          if [ "$SIZE" -gt 1950000000 ]; then
+            MAXZ=14; rm -f "$AREA.pmtiles"
+            pmtiles extract "$SRC" "$AREA.pmtiles" --region="areas/regions/$AREA.geojson" --maxzoom=$MAXZ --download-threads=8
+            SIZE=$(stat -c%s "$AREA.pmtiles")
+          fi
+          pmtiles show "$AREA.pmtiles" | head -20
+          SHA=$(sha256sum "$AREA.pmtiles" | awk '{print $1}')
+          cat > "$AREA.json" <<EOF
+          {"id":"$AREA","url":"https://github.com/${{ github.repository }}/releases/download/$TAG/$AREA.pmtiles","size":$SIZE,"sha256":"$SHA","version":"$PLANET","maxZoom":$MAXZ,"source":"$SRC"}
+          EOF
+          cat "$AREA.json"
+      - name: Upload to release
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4; do
+            gh release upload "$TAG" "$AREA.pmtiles" --clobber && break
+            echo "upload retry $attempt" >&2; sleep $((attempt * 45))
+          done
+          gh release upload "$TAG" "$AREA.json" --clobber
+
+  manifest:
+    needs: [plan, extract]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: maps-manifest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rebuild manifest/areas.json from release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release }}
+        run: |
+          set -euo pipefail
+          mkdir -p meta
+          gh release download "$TAG" --pattern '*.json' --dir meta --clobber || true
+          python3 scripts/build_manifest.py areas/areas.json meta manifest/areas.json
+          git config user.name "Family Mesh Bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add manifest/areas.json
+          git diff --cached --quiet && exit 0
+          git commit -m "Update map areas manifest ($TAG)"
+          for i in 1 2 3 4 5; do git pull --rebase -X theirs origin main && git push origin HEAD:main && break; sleep 10; done
+
