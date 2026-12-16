@@ -34,6 +34,31 @@ The map file is about 2 GB. Downloads redirect to GitHub's file storage, so use 
 
 To check a download yourself: `sha256sum denmark.pmtiles` should print the `sha256` value from the manifest.
 
+
+## Map areas (all launch countries)
+
+Since December 2026 the app can save a map anywhere in the 41 launch countries. Each country is one map file, and big countries are split into regions so every file stays well under GitHub's 2 GB limit:
+
+| Split | How |
+| --- | --- |
+| USA | 50 states and District of Columbia |
+| Canada | 13 provinces and territories |
+| Germany, Poland, Finland, Norway, Sweden, Ukraine | first-level regions (states, voivodeships, regions, counties, län, oblasts) |
+| France | 13 mainland regions (including Corsica) |
+| United Kingdom | Scotland, Wales, Northern Ireland, London and the 8 other English regions |
+| Spain, Italy | autonomous communities / regions |
+
+| File | Address |
+| --- | --- |
+| Area list (what the app reads) | <https://raw.githubusercontent.com/Mbo7682/meshngr-maps/main/manifest/areas.json> |
+| Map files | release [maps-2026-12](https://github.com/Mbo7682/meshngr-maps/releases/tag/maps-2026-12), one `<area id>.pmtiles` per area |
+
+`manifest/areas.json` (format `meshngr-map-areas`, version 1) lists every country and every area with: `id`, `country`, `name` (en/da/de), `bbox`, `outline` (coarse rings used to find the area around a position), `minZoom`, `maxZoom`, `status` (`ready` or `pending`), `url`, `size`, `sha256`, `version` (Protomaps build date) and `source`. Areas still being built are `pending` with no URL; the app shows them as "coming soon".
+
+How it is built: `scripts/prepare_areas.py` turns Natural Earth 1:10m admin-1 boundaries (public domain, naturalearthdata.com) into the cut polygons in `areas/regions/` and the list `areas/areas.json`. The *Build map areas* workflow (`.github/workflows/build-areas.yml`, started by hand under Actions) cuts each area from a Protomaps planet build with `pmtiles extract --region` (range requests only, zoom 0 to 15, or 14 if a file would pass 1.95 GB), uploads it to the release and rebuilds `manifest/areas.json` with `scripts/build_manifest.py`.
+
+The Denmark file and `manifest.json` in `maps-latest` stay as they are for app builds up to 39.
+
 ## How the map is built
 
 The workflow *Publish Denmark map* (`.github/workflows/publish-denmark-map.yml`) runs on the 1st of every month at 06:17 UTC, and can be started by hand under Actions. It:
