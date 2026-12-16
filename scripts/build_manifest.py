@@ -21,6 +21,19 @@ if os.path.isdir(meta_dir):
             except Exception as e:
                 print('skip', name, e, file=sys.stderr)
 
+# Cross-check against the release: a map is only "ready" when its file is there with the announced size.
+assets_tsv = os.path.join(meta_dir, 'assets.tsv')
+if os.path.exists(assets_tsv):
+    sizes = {}
+    for line in open(assets_tsv):
+        parts = line.rstrip('\n').split('\t')
+        if len(parts) == 2:
+            sizes[parts[0]] = int(parts[1])
+    for aid in list(published):
+        if sizes.get(aid + '.pmtiles') != published[aid]['size']:
+            print('not ready (file missing or size differs):', aid, file=sys.stderr)
+            del published[aid]
+
 areas = []
 for a in spec['areas']:
     m = published.get(a['id'])

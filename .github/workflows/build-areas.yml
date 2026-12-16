@@ -117,12 +117,13 @@ jobs:
             echo "retry $attempt" >&2; sleep $((attempt * 30))
           done
           SIZE=$(stat -c%s "$AREA.pmtiles")
-          # GitHub release assets must stay under 2 GiB: drop one zoom level only if needed.
-          if [ "$SIZE" -gt 1950000000 ]; then
-            MAXZ=14; rm -f "$AREA.pmtiles"
+          # GitHub release assets must stay under 2 GiB: drop zoom levels only if needed.
+          while [ "$SIZE" -gt 1950000000 ] && [ "$MAXZ" -gt 12 ]; do
+            MAXZ=$((MAXZ - 1)); rm -f "$AREA.pmtiles"
             pmtiles extract "$SRC" "$AREA.pmtiles" --region="areas/regions/$AREA.geojson" --maxzoom=$MAXZ --download-threads=8
             SIZE=$(stat -c%s "$AREA.pmtiles")
-          fi
+          done
+          [ "$SIZE" -le 2100000000 ] || { echo "$AREA still $SIZE bytes at z$MAXZ" >&2; exit 1; }
           pmtiles show "$AREA.pmtiles" > show.txt; head -20 show.txt
           SHA=$(sha256sum "$AREA.pmtiles" | awk '{print $1}')
           cat > "$AREA.json" <<EOF
@@ -132,10 +133,15 @@ jobs:
       - name: Upload to release
         run: |
           set -euo pipefail
+          ok=""
           for attempt in 1 2 3 4; do
-            gh release upload "$TAG" "$AREA.pmtiles" --clobber && break
+            if gh release upload "$TAG" "$AREA.pmtiles" --clobber; then ok=1; break; fi
             echo "upload retry $attempt" >&2; sleep $((attempt * 45))
           done
+          [ -n "$ok" ] || { echo "upload of $AREA.pmtiles failed" >&2; exit 1; }
+          # Only announce the area once the map file is really in the release with the right size.
+          GOT=$(gh release view "$TAG" --json assets -q ".assets[]|select(.name=="$AREA.pmtiles")|.size")
+          [ "$GOT" = "$(stat -c%s "$AREA.pmtiles")" ] || { echo "asset size mismatch: $GOT" >&2; exit 1; }
           gh release upload "$TAG" "$AREA.json" --clobber
 
   manifest:
@@ -155,6 +161,7 @@ jobs:
           set -euo pipefail
           mkdir -p meta
           gh release download "$TAG" --pattern '*.json' --dir meta --clobber || true
+          gh release view "$TAG" --json assets -q '.assets[]|[.name,.size]|@tsv' > meta/assets.tsv
           python3 scripts/build_manifest.py areas/areas.json meta manifest/areas.json
           git config user.name "Family Mesh Bot"
           git config user.email "bot@users.noreply.github.com"
