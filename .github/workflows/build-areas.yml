@@ -140,7 +140,7 @@ jobs:
           done
           [ -n "$ok" ] || { echo "upload of $AREA.pmtiles failed" >&2; exit 1; }
           # Only announce the area once the map file is really in the release with the right size.
-          GOT=$(gh release view "$TAG" --json assets -q ".assets[]|select(.name=="$AREA.pmtiles")|.size")
+          GOT=$(gh release view "$TAG" --json assets -q '.assets[]|[.name,.size]|@tsv' | awk -v n="$AREA.pmtiles" '$1==n{print $2}')
           [ "$GOT" = "$(stat -c%s "$AREA.pmtiles")" ] || { echo "asset size mismatch: $GOT" >&2; exit 1; }
           gh release upload "$TAG" "$AREA.json" --clobber
 
