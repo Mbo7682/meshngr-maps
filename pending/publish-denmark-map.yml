@@ -1,0 +1,98 @@
+# Builds a Denmark + southern Sweden / northern Germany PMTiles extract from
+# the latest Protomaps daily planet (ODbL — © OpenStreetMap contributors).
+# Does not hit tile.openstreetmap.org.
+name: Publish Denmark map
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 6 1 * *'
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install pmtiles CLI
+        run: |
+          set -euo pipefail
+          VER=1.28.2
+          curl -fsSL -o pmtiles.tgz \
+            "https://github.com/protomaps/go-pmtiles/releases/download/v${VER}/go-pmtiles_${VER}_Linux_x86_64.tar.gz"
+          tar -xzf pmtiles.tgz
+          sudo mv pmtiles /usr/local/bin/pmtiles
+          pmtiles --help >/dev/null
+
+      - name: Resolve latest Protomaps daily build
+        id: planet
+        run: |
+          set -euo pipefail
+          DATE=""
+          for i in 1 2 3 4 5; do
+            CAND=$(date -u -d "${i} days ago" +%Y%m%d)
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' -I "https://build.protomaps.com/${CAND}.pmtiles")
+            if [ "$CODE" = "200" ] || [ "$CODE" = "302" ]; then
+              DATE="$CAND"
+              break
+            fi
+          done
+          if [ -z "$DATE" ]; then
+            echo "No recent Protomaps daily build found" >&2
+            exit 1
+          fi
+          echo "date=$DATE" >> "$GITHUB_OUTPUT"
+          echo "Using https://build.protomaps.com/${DATE}.pmtiles"
+
+      - name: Extract regional PMTiles (z0–15)
+        run: |
+          set -euo pipefail
+          # W,S,E,N — Denmark, southern Sweden, northern Germany
+          pmtiles extract \
+            "https://build.protomaps.com/${{ steps.planet.outputs.date }}.pmtiles" \
+            denmark.pmtiles \
+            --bbox=7.5,53.0,16.5,58.5 \
+            --maxzoom=15
+
+      - name: Write manifest
+        run: |
+          set -euo pipefail
+          SIZE=$(stat -c%s denmark.pmtiles)
+          SHA=$(sha256sum denmark.pmtiles | awk '{print $1}')
+          cat > manifest.json <<EOF
+          {
+            "name": "denmark",
+            "version": "${{ steps.planet.outputs.date }}",
+            "url": "https://github.com/${{ github.repository }}/releases/download/maps-latest/denmark.pmtiles",
+            "bbox": [7.5, 53.0, 16.5, 58.5],
+            "minZoom": 0,
+            "maxZoom": 15,
+            "size": ${SIZE},
+            "sha256": "${SHA}",
+            "attribution": "(c) OpenStreetMap contributors",
+            "license": "ODbL",
+            "source": "https://build.protomaps.com/${{ steps.planet.outputs.date }}.pmtiles"
+          }
+          EOF
+          cat manifest.json
+
+      - name: Publish GitHub Release maps-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view maps-latest >/dev/null 2>&1; then
+            gh release delete maps-latest --yes --cleanup-tag
+          fi
+          gh release create maps-latest \
+            denmark.pmtiles \
+            manifest.json \
+            --title "Offline map ${{ steps.planet.outputs.date }}" \
+            --notes "Denmark + southern Sweden + northern Germany extract (z0–15) from Protomaps ${{ steps.planet.outputs.date }}. Map data (c) OpenStreetMap contributors (ODbL)."
